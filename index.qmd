@@ -152,6 +152,8 @@ A specific limitation is that shooting percentage alone omits defensive performa
 
 **Multicollinearity Analysis**
 
+Here is some new stuff
+
 akjl;lkaj;lkj
 
 ```{r}
@@ -161,6 +163,8 @@ akjl;lkaj;lkj
 ### Replace with another question or finding
 
 **Present a method from a different family and its most useful evidence. Combine this with the preceding subsection if that creates a clearer story.**
+
+**Cross Validation and Shrinkage**
 
 ```{r}
 # Analysis code for this part.
