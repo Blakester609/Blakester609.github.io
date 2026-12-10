@@ -152,18 +152,12 @@ A specific limitation is that shooting percentage alone omits defensive performa
 
 **Multicollinearity Analysis**
 
-Here is some new stuff
-
-
-
 ```{r}
 # Analysis code for this part.
 ```
 
 ### Do correlated shooting stats and outlier seasons distort win-percentage effects?
 
-
-**Cross Validation and Shrinkage**
 
 ```{r}
 # Analysis code for this part.
@@ -225,14 +219,14 @@ cor(pred_full, pred_reduced)
 max(abs(pred_full - pred_reduced))
 
 # 4. Influence diagnostics & top influential team-seasons
-diag_data <- diag_data %>%
+diag_data_new <- diag_data %>%
   mutate(
     cooks_d = cooks.distance(reduced_diag_model),
     leverage = hatvalues(reduced_diag_model),
     stud_resid = rstudent(reduced_diag_model)
   )
 
-top_influential <- diag_data %>%
+top_influential <- diag_data_new %>%
   arrange(desc(cooks_d)) %>%
   select(any_of(c("Team_clean", "Year", "win_pct", "FG_pct", present_cols, "cooks_d", "leverage", "stud_resid"))) %>%
   slice_head(n = 5)
@@ -240,10 +234,10 @@ top_influential <- diag_data %>%
 top_influential
 
 # Sensitivity check without top 3 most influential team-seasons
-drop_idx <- order(diag_data$cooks_d, decreasing = TRUE)[1:3]
+drop_idx <- order(diag_data_new$cooks_d, decreasing = TRUE)[1:3]
 robust_model <- lm(
   reformulate(reduced_terms, response = "win_pct"),
-  data = diag_data[-drop_idx, ]
+  data = diag_data_new[-drop_idx, ]
 )
 
 data.frame(
@@ -255,6 +249,149 @@ data.frame(
 Adding pace, ratings, scoring, and rebounding stats to the baseline `FG_pct` model tests whether multi-predictor collinearity or extreme team-seasons distort estimated effects on `win_pct`. In the expanded model, variance inflation factors are high for `PTS` (343.0), `DRtg` (113.0), `NRtg` (138.3), `Pace` (112.1), and the rebound variables `ORB` (768.7), `DRB` (2016.1), and `TRB` (1740.3) because these metrics overlap mathematically—most directly because total rebounds combine offensive and defensive rebounds.
 
 Removing `PTS` lowers VIFs for `DRtg` (6.24), `NRtg` (7.62), and `Pace` (5.72) while preserving nearly identical fitted win percentages ($r = 0.999998$, max difference 0.093 percentage points), though keeping `TRB` alongside `ORB` and `DRB` still leaves rebound VIFs elevated. Checking influence highlights team-seasons such as the 2012 76ers, 2021 Thunder, and 2018 Mavericks, yet refitting without the top three influential seasons leaves the `FG_pct` slope (0.3203 vs. 0.2985) and `NRtg` slope (2.8386 vs. 2.8602) consistent, indicating that the overall pattern is robust rather than driven by a handful of seasons.
+
+**Cross Validation and Shrinkage**
+
+### Which predictors are the ones that most accurately predict team winning percentage? 
+
+In order to both fit a better model and best determine which variables are the best predictors of team winning percentage, we employ several selection and shrinkage methods. These include subset selection, LASSO regression, and cross-validation. For the following analyses, we will use the reduced model from the multicollinearity analysis above. 
+
+#### Best Subset Selection 
+
+```{r}
+library(bestglm)
+library(glmnet)
+library(ggfortify)
+library(rsample)
+library(yardstick)
+library(broom)
+library(dplyr)
+
+usable_cols <- c("win_pct", "3P_Percent", "2P_Percent", "FT_Percent", "ORB", "DRB", "AST", "TOV", "OPtg", "DRtg", "Pace", "TS_percent")
+diag_data_numeric <- diag_data |> select(usable_cols) |> mutate(across(where(is.character), as.double))
+
+# diag_data_numeric <- as.data.frame(diag_data_numeric)
+
+reduced_model_bestglm <- diag_data_numeric |> relocate(win_pct, .after = last_col())
+reduced_model_bestglm <- as.data.frame(reduced_model_bestglm)
+best_subsets_bic <- bestglm(reduced_model_bestglm, IC = "BIC", method = "exhaustive", TopModels = 5)
+best_subsets_bic$BestModels
+summary(best_subsets_bic$BestModel)
+
+best_subsets_aic <- bestglm(reduced_model_bestglm, IC = "AIC", method = "exhaustive", TopModels = 5)
+best_subsets_aic$BestModels
+summary(best_subsets_aic$BestModel)
+
+
+```
+
+As we were setting up `bestglm` to run best subsets, we ran into an error, because we had columns in our dataset that were perfectly collinear. In order for best subsets to work, we had to remove the columns `PTS` and `NRtg` from the dataset. 
+
+Using best subset selection with AIC versus with BIC gave very different outputs for the best model. Using BIC as the metric for best subset selection, the best model only consisted of two predictors: the offensive rating and the defensive rating. This makes sense, since these two predictors represent an overall rating of offensive vs. defensive performance. It would make sense that these two predictors capture a lot of information about how a team performs on both sides of the ball, and BIC approximates a comparison of Bayes factors, so these two predictors provide much more predictive power under the assumptions of BIC relative to the other predictors. However, this is not what we want: we instead want to understand what other factors contribute to predicting a team's winning percentage, in addition to offensive and defensive rating. 
+
+Using AIC as the metric for best subset prediction, the best model also included coefficients for the per-game stats of offensive rebounds, defensive rebounds, assists, turnovers, pace, and true shooting percentage. 
+
+#### LASSO and Cross-Validation
+
+Next, we implement LASSO regression. We do this to allow less important predictors to have their coefficients set to zero.
+
+```{r}
+data_x <- model.matrix(win_pct ~ ., data = reduced_model_bestglm)[, -1]
+data_y <- reduced_model_bestglm$win_pct
+
+glmnet_fold_id <- sample(
+  rep(seq_len(10), length.out = nrow(reduced_model_bestglm))
+)
+
+
+lasso_cv <- cv.glmnet(
+  x = data_x, y = data_y,
+  alpha = 1, standardize = TRUE,
+  type.measure = "mse",
+  foldid = glmnet_fold_id
+)
+
+c("lasso.lambda.min" = lasso_cv$lambda.min, "lasso.lambda.1se" = lasso_cv$lambda.1se)
+
+tibble(
+  log_lambda = log(lasso_cv$lambda),
+  mean_mse = lasso_cv$cvm,
+  se = lasso_cv$cvsd
+) |>
+  ggplot(aes(log_lambda, mean_mse)) +
+  geom_ribbon(
+    aes(ymin = mean_mse - se,
+        ymax = mean_mse + se)
+  ) +
+  geom_line() +
+  geom_vline(
+    xintercept = log(c(
+      lasso_cv$lambda.min,
+      lasso_cv$lambda.1se
+    )),
+    linetype = c("dotted", "dashed")
+  )
+
+lasso_lambda <- lasso_cv$lambda.1se
+
+lasso_coefs <- coef(
+  lasso_cv, s = "lambda.1se"
+)
+
+lasso_cv_df <- as.data.frame(as.matrix(lasso_coefs))
+colnames(lasso_coefs) <- "estimate"
+lasso_coef_table <- tibble::rownames_to_column(lasso_cv_df, var = "predictor")
+lasso_coef_table
+
+
+
+```
+
+
+```{r}
+glmnet_fold_id <- sample(
+  rep(seq_len(10), length.out = nrow(reduced_model_bestglm))
+)
+
+ridge_cv <- cv.glmnet(
+  x = data_x, y = data_y,
+  alpha = 0, standardize = TRUE,
+  type.measure = "mse",
+  foldid = glmnet_fold_id
+)
+
+c("ridge.lambda.min" = ridge_cv$lambda.min, "ridge.lambda.1se" = ridge_cv$lambda.1se)
+
+tibble(
+  log_lambda = log(ridge_cv$lambda),
+  mean_mse = ridge_cv$cvm,
+  se = ridge_cv$cvsd
+) |>
+  ggplot(aes(log_lambda, mean_mse)) +
+  geom_ribbon(
+    aes(ymin = mean_mse - se,
+        ymax = mean_mse + se)
+  ) +
+  geom_line() +
+  geom_vline(
+    xintercept = log(c(
+      ridge_cv$lambda.min,
+      ridge_cv$lambda.1se
+    )),
+    linetype = c("dotted", "dashed")
+  )
+
+ridge_lambda <- ridge_cv$lambda.1se
+
+ridge_coefs <- coef(
+  ridge_cv, s = "lambda.1se"
+)
+
+ridge_cv_df <- as.data.frame(as.matrix(ridge_coefs))
+colnames(ridge_cv_df) <- "Estimate"
+coef_table <- tibble::rownames_to_column(ridge_cv_df, var = "predictor")
+coef_table
+```
 
 ## A new direction with AI
 
