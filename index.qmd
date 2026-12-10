@@ -254,17 +254,83 @@ Removing `PTS` lowers VIFs for `DRtg` (6.24), `NRtg` (7.62), and `Pace` (5.72) w
 
 ## A new direction with AI
 
-**Explain the need revealed by your preliminary course-based work, the extension you implemented with AI support, and what it contributes to the same research question. Show its substantive result on this page and summarize your independent checks. If the extension is an untaught comparator, evaluate it against the core course-based model. Link to the AI-use record instead of placing a transcript here.**
+Our preliminary baseline and STAT 330 diagnostics showed that `FG_pct` alone leaves out defensive and possession dynamics, while multi-predictor linear regression and LASSO rely on additive, linear relationships across box-score and rating variables (`ORtg`, `DRtg`, shooting splits, rebounds, assists, turnovers, and pace). To test whether nonlinear interactions among these same predictors improve out-of-sample predictions of `win_pct`, we used AI assistance to implement a Random Forest (`ranger`) comparator evaluated on the exact same 10-fold cross-validation splits alongside a linear regression model fitted to the same non-redundant predictor set.
+
+By comparing out-of-sample RMSE and MAE across identical folds against both linear regression and a training-mean baseline, this extension directly addresses our research question: it shows whether flexible tree splits capture extra win-percentage signal beyond additive linear effects or whether simpler linear/regularized models generalize just as well on season-level aggregates.
+
+We verified the extension independently in two ways without relying on AI: (1) we reviewed the `ranger` and `yardstick` documentation and verified by hand on Fold 1 that $\sqrt{\text{mean}((y - \hat{y})^2)}$ matches `rmse_vec()` while checking prediction ranges, and (2) we compared both models against a naive mean benchmark and re-ran cross-validation with a different seed (`set.seed(2026)`) and `num.trees = 1000` to confirm the error pattern was consistent.
+
+Details of our prompts, accepted or modified code, and remaining limitations are in the [AI-use record](ai-use.qmd).
 
 ```{r}
 # Implement the verified extension or show its most useful result.
+
+library(dplyr)
+library(purrr)
+library(rsample)
+library(yardstick)
+library(ranger)
+
+predictor_pool <- c(
+  "FG_pct", "3P_Percent", "2P_Percent", "FT_Percent",
+  "ORB", "DRB", "AST", "TOV", "ORtg", "DRtg", "Pace", "TS_percent"
+)
+active_predictors <- intersect(predictor_pool, names(diag_data))
+
+rf_model_df <- diag_data %>%
+  select(win_pct, all_of(active_predictors)) %>%
+  mutate(across(everything(), as.numeric)) %>%
+  na.omit()
+
+set.seed(330)
+cv_folds <- vfold_cv(rf_model_df, v = 10)
+
+fold_metrics <- map_dfr(seq_along(cv_folds$splits), function(i) {
+  train_df <- analysis(cv_folds$splits[[i]])
+  test_df  <- assessment(cv_folds$splits[[i]])
+
+  lm_fit  <- lm(win_pct ~ ., data = train_df)
+  lm_pred <- predict(lm_fit, newdata = test_df)
+
+  rf_fit  <- ranger(win_pct ~ ., data = train_df, num.trees = 500, seed = 330 + i)
+  rf_pred <- predict(rf_fit, data = test_df)$predictions
+
+  mean_pred <- rep(mean(train_df$win_pct), nrow(test_df))
+
+  tibble(
+    fold      = i,
+    mean_rmse = rmse_vec(truth = test_df$win_pct, estimate = mean_pred),
+    lm_rmse   = rmse_vec(truth = test_df$win_pct, estimate = lm_pred),
+    rf_rmse   = rmse_vec(truth = test_df$win_pct, estimate = rf_pred),
+    lm_mae    = mae_vec(truth = test_df$win_pct, estimate = lm_pred),
+    rf_mae    = mae_vec(truth = test_df$win_pct, estimate = rf_pred)
+  )
+})
+
+cv_summary_tbl <- fold_metrics %>%
+  summarise(
+    Mean_Benchmark_RMSE = round(mean(mean_rmse), 2),
+    Linear_Model_RMSE   = round(mean(lm_rmse), 2),
+    Random_Forest_RMSE  = round(mean(rf_rmse), 2),
+    Linear_Model_MAE    = round(mean(lm_mae), 2),
+    Random_Forest_MAE   = round(mean(rf_mae), 2)
+  )
+
+knitr::kable(
+  cv_summary_tbl,
+  caption = "10-fold cross-validation error comparing a naive mean baseline, linear regression, and random forest"
+)
 ```
 
 Details are in the [AI-use record](ai-use.qmd).
 
 ## What this means
 
-**Answer the research question directly. Distinguish statistical evidence from practical importance, state the most consequential limitations, and suggest one sensible next step. Avoid causal claims unless the study design supports them.**
+An NBA team's regular-season winning percentage is most strongly associated with its two-way scoring efficiency—scoring efficiently (`ORtg` and shooting efficiency) while preventing opponent scoring (`DRtg`)—alongside possession and ball-control factors such as turnovers, rebounding, and pace, rather than field-goal percentage alone. While field-goal percentage correlates positively with winning percentage in the baseline model, omitting defensive performance, pace, and possession context leaves substantial variation unexplained.
+
+Statistically, adding efficiency ratings and box-score predictors—and addressing collinearity, shrinkage, and nonlinear tree comparators—sharply improves model fit and out-of-sample accuracy over `FG_pct` alone. Practically, even modest shifts in offensive or defensive efficiency or turnover control correspond to meaningful differences in expected wins across an 82-game NBA regular season, helping fans and broadcasters tell whether a team's record reflects sustainable two-way play or narrow shooting margins.
+
+The most consequential limitations stem from the observational, season-level study design: same-season statistics are associated with win outcomes rather than proving causal effects, season averages mask injuries, trades, and lineup changes, and repeated franchises across seasons may violate standard independence assumptions. A sensible next step is to model possession-adjusted "four factors" (effective field-goal percentage, turnover rate, offensive/defensive rebounding rates, and free-throw rate) accounting for opponent strength of schedule.
 
 ## Data and code
 
