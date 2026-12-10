@@ -263,36 +263,108 @@ We verified the extension independently in two ways without relying on AI: (1) w
 Details of our prompts, accepted or modified code, and remaining limitations are in the [AI-use record](ai-use.qmd).
 
 ```{r}
-# Implement the verified extension or show its most useful result.
-
 library(dplyr)
 library(purrr)
 library(rsample)
 library(yardstick)
 library(ranger)
+library(janitor)
+library(rpart)
+library(rpart.plot)
+library(stringr)
+library(readr)
 
-predictor_pool <- c(
-  "FG_pct", "3P_Percent", "2P_Percent", "FT_Percent",
-  "ORB", "DRB", "AST", "TOV", "ORtg", "DRtg", "Pace", "TS_percent"
+# Ensure baseline objects exist if running this chunk standalone
+if (!exists("diag_data")) {
+  if (!exists("baseline_data") || !exists("baseline_pergame") || !exists("baseline_advanced")) {
+    data_dir <- if (dir.exists("nba_data_2000_2023")) {
+      "nba_data_2000_2023"
+    } else {
+      "Data Set/archive Data Set"
+    }
+    baseline_pergame <- read_csv(
+      file.path(data_dir, "pergame_stats_total.csv"),
+      show_col_types = FALSE
+    )
+    baseline_advanced <- read_csv(
+      file.path(data_dir, "advanced_stats_total.csv"),
+      col_types = cols(.default = col_character()),
+      show_col_types = FALSE
+    )
+    baseline_shooting <- baseline_pergame %>%
+      filter(Team != "League Average") %>%
+      transmute(
+        Team_clean = str_trim(str_remove_all(Team, fixed("*"))),
+        Year = as.integer(Year),
+        FG_pct = 100 * FG_Percent
+      )
+    baseline_records <- baseline_advanced %>%
+      transmute(
+        Team_clean = str_trim(str_remove_all(Team, fixed("*"))),
+        Year = suppressWarnings(as.integer(Year)),
+        wins = suppressWarnings(as.numeric(W)),
+        losses = suppressWarnings(as.numeric(L))
+      ) %>%
+      filter(!is.na(wins), !is.na(losses), wins + losses > 0)
+    baseline_data <- inner_join(
+      baseline_shooting, baseline_records,
+      by = c("Team_clean", "Year"),
+      relationship = "one-to-one"
+    ) %>%
+      mutate(win_pct = 100 * wins / (wins + losses))
+  }
+
+  pergame_extra <- baseline_pergame %>%
+    filter(Team != "League Average") %>%
+    mutate(
+      Team_clean = str_trim(str_remove_all(Team, fixed("*"))),
+      Year = as.integer(Year)
+    ) %>%
+    select(-any_of(c("Team", "FG%")))
+
+  adv_extra <- baseline_advanced %>%
+    mutate(
+      Team_clean = str_trim(str_remove_all(Team, fixed("*"))),
+      Year = suppressWarnings(as.integer(Year))
+    ) %>%
+    select(-any_of(c("Team", "W", "L")))
+
+  diag_data <- baseline_data %>%
+    left_join(pergame_extra, by = c("Team_clean", "Year")) %>%
+    left_join(adv_extra, by = c("Team_clean", "Year"))
+}
+
+diag_clean_names <- janitor::clean_names(diag_data)
+
+candidate_pool <- c(
+  "fg_pct", "x3p_percent", "x2p_percent", "ft_percent",
+  "x3p", "x2p", "ft",
+  "orb", "drb", "ast", "tov", "ortg", "drtg", "pace", "ts_percent", "ts"
 )
-active_predictors <- intersect(predictor_pool, names(diag_data))
+active_predictors <- intersect(candidate_pool, names(diag_clean_names))
+stopifnot(length(active_predictors) > 0)
 
-rf_model_df <- diag_data %>%
+rf_model_df <- diag_clean_names %>%
   select(win_pct, all_of(active_predictors)) %>%
-  mutate(across(everything(), as.numeric)) %>%
+  mutate(across(everything(), ~ suppressWarnings(as.numeric(.)))) %>%
   na.omit()
 
 set.seed(330)
 cv_folds <- vfold_cv(rf_model_df, v = 10)
 
 fold_metrics <- map_dfr(seq_along(cv_folds$splits), function(i) {
-  train_df <- analysis(cv_folds$splits[[i]])
-  test_df  <- assessment(cv_folds$splits[[i]])
+  train_df <- as.data.frame(analysis(cv_folds$splits[[i]]))
+  test_df  <- as.data.frame(assessment(cv_folds$splits[[i]]))
 
   lm_fit  <- lm(win_pct ~ ., data = train_df)
   lm_pred <- predict(lm_fit, newdata = test_df)
 
-  rf_fit  <- ranger(win_pct ~ ., data = train_df, num.trees = 500, seed = 330 + i)
+  rf_fit <- ranger(
+    dependent.variable.name = "win_pct",
+    data = train_df,
+    num.trees = 500,
+    seed = 330 + i
+  )
   rf_pred <- predict(rf_fit, data = test_df)$predictions
 
   mean_pred <- rep(mean(train_df$win_pct), nrow(test_df))
@@ -319,6 +391,26 @@ cv_summary_tbl <- fold_metrics %>%
 knitr::kable(
   cv_summary_tbl,
   caption = "10-fold cross-validation error comparing a naive mean baseline, linear regression, and random forest"
+)
+
+tree_fit <- rpart(
+  win_pct ~ .,
+  data = rf_model_df,
+  method = "anova",
+  control = rpart.control(cp = 0.015, maxdepth = 4)
+)
+
+rpart.plot(
+  tree_fit,
+  type = 4,
+  extra = 101,
+  under = TRUE,
+  faclen = 0,
+  digits = 3,
+  box.palette = "BuGn",
+  shadow.col = "gray",
+  nn = FALSE,
+  main = "Regression Tree Predicting NBA Team Winning Percentage (2000–2023)"
 )
 ```
 
